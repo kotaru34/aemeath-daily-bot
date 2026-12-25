@@ -1,7 +1,6 @@
 timezone = "Europe/Berlin"
 hours = [9, 14, 20]
 archive = "/var/lib/aemeath/art"
-database = "/var/lib/aemeath/state.sqlite"
 chat_id = "@your_channel"
 caption = "Aemeath | Wuthering Waves\nArtist: {artist}\nSource: {source}\n{url}"
 max_age_days = 14

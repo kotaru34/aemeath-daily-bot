@@ -1,11 +1,13 @@
 import argparse
 import datetime as dt
-import fcntl
 import hashlib
 import io
 import logging
 import os
-import sqlite3
+import psycopg
+from psycopg.types.json import Jsonb
+import warnings
+from db import initialize
 import time
 import tomllib
 from pathlib import Path
@@ -15,7 +17,8 @@ import requests
 from PIL import Image, ImageOps
 
 LOG = logging.getLogger("aemeath")
-Image.MAX_IMAGE_PIXELS = 30_000_000
+Image.MAX_IMAGE_PIXELS = 16_000_000
+warnings.simplefilter('error', Image.DecompressionBombWarning)
 HTTP = requests.Session()
 HTTP.headers["User-Agent"] = "AemeathDailyBot/1.0 (scheduled fan art aggregator)"
 
@@ -78,9 +81,13 @@ def duplicate(db, sha, dh, distance):
 
 def download(p,c):
     headers={"Referer":"https://www.pixiv.net/"} if p["source"]=="pixiv" else {}
-    if urlparse(p["image"]).scheme!="https":
+    u=urlparse(p["image"])
+    allowed={"danbooru":("donmai.us",),"gelbooru":("gelbooru.com",),"pixiv":("pximg.net",)}[p["source"]]
+    if u.scheme!="https" or u.username or u.password or u.port not in (None,443) or not any(u.hostname==h or (u.hostname or "").endswith("."+h) for h in allowed):
         raise ValueError("HTTPS required")
-    with get(p["image"],stream=True,headers=headers) as r:
+    with get(p["image"],stream=True,headers=headers,allow_redirects=False) as r:
+        if r.status_code != 200:
+            raise ValueError("unexpected image response")
         data=bytearray()
         for chunk in r.iter_content(65536):
             data.extend(chunk)
@@ -97,7 +104,7 @@ def publish(db,c,p,slot):
     sha=hashlib.sha256(data).hexdigest()
     dh=fingerprint(im)
     if duplicate(db,sha,dh,c["hash_distance"]):
-        db.execute("INSERT OR IGNORE INTO seen VALUES (?)",(p["key"],))
+        db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
         db.commit()
         return False
     caption=c["caption"].format(**p)
@@ -113,19 +120,19 @@ def publish(db,c,p,slot):
     tmp.write_bytes(data)
     tmp.replace(archive)
     # Reserve before network I/O: ambiguous outcomes are never retried automatically.
-    with db:
-        db.execute("INSERT INTO art VALUES (?,?,?,?,?,?,?)",(sha,dh,p["key"],slot,"pending",time.time(),None))
-        db.execute("INSERT OR IGNORE INTO seen VALUES (?)",(p["key"],))
+    with db.transaction():
+        db.execute("INSERT INTO art VALUES (%s,%s,%s,%s,%s,%s,%s)",(sha,dh,p["key"],slot,"pending",time.time(),None))
+        db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
     try:
         response=HTTP.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendPhoto",data={"chat_id":c["chat_id"],"caption":caption},files={"photo":("art.jpg",buf.getvalue(),"image/jpeg")},timeout=(10,60))
         result=response.json()
         if result.get("ok"):
-            with db:
-                db.execute("UPDATE art SET status='sent',message_id=? WHERE sha=?",(result["result"]["message_id"],sha))
+            with db.transaction():
+                db.execute("UPDATE art SET status='sent',message_id=%s WHERE sha=%s",(result["result"]["message_id"],sha))
         elif result.get("ok") is False and response.status_code in (400,401,403,429):
-            with db:
-                db.execute("DELETE FROM art WHERE sha=?",(sha,))
-                db.execute("DELETE FROM seen WHERE key=?",(p["key"],))
+            with db.transaction():
+                db.execute("DELETE FROM art WHERE sha=%s",(sha,))
+                db.execute("DELETE FROM seen WHERE key=%s",(p["key"],))
             archive.unlink(missing_ok=True)
             LOG.warning("Telegram rejected post: HTTP %s",response.status_code)
         else:
@@ -136,20 +143,22 @@ def publish(db,c,p,slot):
 
 def run(c,db):
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
+    cutoff=time.time()-c["max_age_days"]*86400
+    db.execute("DELETE FROM queue WHERE created<%s OR key IN (SELECT key FROM seen)",(cutoff,))
+    for p in candidates(c):
+        try:
+            created=date_of(p["date"])
+            if cutoff<=created<=time.time():
+                db.execute("INSERT INTO queue(key,created,payload) SELECT %s,%s,%s WHERE NOT EXISTS (SELECT 1 FROM seen WHERE key=%s) ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload",(p["key"],created,Jsonb(p),p["key"]))
+        except (ValueError,TypeError,KeyError):
+            continue
     if now.hour not in c["hours"]:
         return
     slot=now.strftime("%Y-%m-%d-%H")
-    if db.execute("SELECT 1 FROM art WHERE slot=?",(slot,)).fetchone():
+    if db.execute("SELECT 1 FROM art WHERE slot=%s",(slot,)).fetchone():
         return
-    pool=[]
-    for p in candidates(c):
-        try:
-            age=time.time()-date_of(p["date"])
-            if 0<=age<=c["max_age_days"]*86400 and not db.execute("SELECT 1 FROM seen WHERE key=?",(p["key"],)).fetchone():
-                pool.append((age,p))
-        except (ValueError,TypeError,KeyError):
-            continue
-    for _,p in sorted(pool,key=lambda x:x[0])[:20]:
+    for p, in db.execute("SELECT payload FROM queue WHERE key NOT IN (SELECT key FROM seen) ORDER BY created DESC LIMIT 20"):
+
         try:
             if publish(db,c,p,slot):
                 break
@@ -159,26 +168,27 @@ def run(c,db):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",default="/etc/aemeath/config.toml")
-    parser.add_argument("command",choices=["run","stats"],default="run",nargs="?")
+    parser.add_argument("command",choices=["run","stats"],default="run",nargs="%s")
     args=parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     with open(args.config,"rb") as f:
         c=tomllib.load(f)
     Path(c["archive"]).mkdir(parents=True,exist_ok=True)
-    Path(c["database"]).parent.mkdir(parents=True,exist_ok=True)
-    with open(c["database"]+".lock","a") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        with sqlite3.connect(c["database"]) as db:
-            db.executescript("CREATE TABLE IF NOT EXISTS art(sha TEXT PRIMARY KEY,dh TEXT,key TEXT UNIQUE,slot TEXT UNIQUE,status TEXT,created REAL,message_id INTEGER); CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY);")
-            if args.command=="stats":
-                print("Posts:",db.execute("SELECT status,count(*) FROM art GROUP BY status").fetchall())
-                print("Seen:",db.execute("SELECT count(*) FROM seen").fetchone()[0])
-                return
-            if not os.getenv("BOT_TOKEN"):
-                raise SystemExit("BOT_TOKEN missing")
-            run(c,db)
-            for sha, in db.execute("SELECT sha FROM art WHERE created<?",(time.time()-c["keep_days"]*86400,)):
-                (Path(c["archive"])/(sha+".img")).unlink(missing_ok=True)
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, connect_timeout=10) as db:
+        if not db.execute("SELECT pg_try_advisory_lock(184722, 1)").fetchone()[0]:
+            LOG.info("Another worker is active")
+            return
+        initialize(db)
+        if args.command=="stats":
+            print("Posts:",db.execute("SELECT status,count(*) FROM art GROUP BY status").fetchall())
+            print("Seen:",db.execute("SELECT count(*) FROM seen").fetchone()[0])
+            print("Queue:",db.execute("SELECT count(*) FROM queue").fetchone()[0])
+            return
+        if not os.getenv("BOT_TOKEN"):
+            raise SystemExit("BOT_TOKEN missing")
+        run(c,db)
+        for sha, in db.execute("SELECT sha FROM art WHERE created<%s AND status='sent'",(time.time()-c["keep_days"]*86400,)):
+            (Path(c["archive"])/(sha+".img")).unlink(missing_ok=True)
 
 if __name__=="__main__":
     main()
