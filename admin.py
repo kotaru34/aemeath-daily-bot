@@ -14,7 +14,7 @@ from bot import run
 
 LOG=logging.getLogger("aemeath.admin")
 SOURCES=("danbooru","gelbooru","pixiv")
-MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"}]]}
+MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"}]]}
 
 def api(method, **payload):
     r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
@@ -52,6 +52,12 @@ def handle(db,update,base):
     parts=raw.split(maxsplit=1)
     cmd=parts[0].lstrip("/").split("@",1)[0] if parts else "menu"
     arg=parts[1] if len(parts)>1 else ""
+    state_key="caption_edit:"+str(chat)
+    editing=db.execute("SELECT value FROM admin_state WHERE key=%s",(state_key,)).fetchone()
+    if not cb and editing and editing[0]>time.time() and not raw.startswith("/"):
+        cmd,arg="caption",raw
+    elif cmd=="cancel":
+        db.execute("DELETE FROM admin_state WHERE key=%s",(state_key,))
     c=effective_config(db,base)
     keyboard=MENU
     formatted=False
@@ -85,9 +91,16 @@ def handle(db,update,base):
             msg="Hours saved: "+str(hours)
         except ValueError:
             msg="Usage: /hours 9 14 20"
+    elif cmd=="cancel":
+        msg="Editing cancelled."
+    elif cmd=="caption" and not arg:
+        db.execute("INSERT INTO admin_state VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(state_key,int(time.time())+600))
+        msg="Send your new caption as a separate message. Line breaks are preserved. /cancel to abort."
+        keyboard={"inline_keyboard":[[{"text":"Cancel","callback_data":"cancel"}]]}
     elif cmd=="caption":
         if caption_valid(arg):
             save(db,"caption",arg)
+            db.execute("DELETE FROM admin_state WHERE key=%s",(state_key,))
             actual=effective_config(db,base)["caption"]
             if actual != arg:
                 raise RuntimeError("Caption readback mismatch")
