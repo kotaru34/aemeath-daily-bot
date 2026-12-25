@@ -9,7 +9,9 @@ def signatures(im):
     w,h=im.size
     result=[]
     for left,top,right,bottom in ((0,0,0,0),(.08,.08,.08,.08),(.16,.16,.16,.16),(.25,.25,.25,.25),(.25,0,0,0),(0,0,.25,0),(0,.25,0,0),(0,0,0,.25)):
-        crop=im.crop((int(w*left),int(h*top),max(1,int(w*(1-right))),max(1,int(h*(1-bottom))))
+        x0, y0 = int(w*left), int(h*top)
+        x1, y1 = max(x0+1,int(w*(1-right))), max(y0+1,int(h*(1-bottom)))
+        crop = im.crop((x0, y0, x1, y1))
         result.extend((dhash(crop),dhash(ImageOps.mirror(crop))))
     return result
 
