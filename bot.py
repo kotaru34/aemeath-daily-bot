@@ -105,7 +105,6 @@ def publish(db,c,p,slot):
     dh=fingerprint(im)
     if duplicate(db,sha,dh,c["hash_distance"]):
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
-        db.commit()
         return False
     caption=c["caption"].format(**p)
     if len(caption.encode("utf-16-le"))//2>1024:
@@ -152,6 +151,8 @@ def run(c,db):
                 db.execute("INSERT INTO queue(key,created,payload) SELECT %s,%s,%s WHERE NOT EXISTS (SELECT 1 FROM seen WHERE key=%s) ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload",(p["key"],created,Jsonb(p),p["key"]))
         except (ValueError,TypeError,KeyError):
             continue
+    LOG.info("Queue: %s candidates", db.execute("SELECT count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen)").fetchone()[0])
+    now=dt.datetime.now(ZoneInfo(c["timezone"]))
     if now.hour not in c["hours"]:
         return
     slot=now.strftime("%Y-%m-%d-%H")
@@ -168,7 +169,7 @@ def run(c,db):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",default="/etc/aemeath/config.toml")
-    parser.add_argument("command",choices=["run","stats"],default="run",nargs="%s")
+    parser.add_argument("command",choices=["run","stats"],default="run",nargs="?")
     args=parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     with open(args.config,"rb") as f:
