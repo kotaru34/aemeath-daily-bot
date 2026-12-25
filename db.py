@@ -18,6 +18,8 @@ def effective_config(db, base):
     import copy
     c=copy.deepcopy(base)
     for key,value in db.execute("SELECT key,value FROM settings"):
+        if isinstance(key, bytes):
+            key=key.decode("utf-8")
         if key in ("hours","caption","paused"):
             c[key]=value
         elif key in ("danbooru","gelbooru","pixiv"):
