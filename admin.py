@@ -4,6 +4,8 @@ import os
 import time
 import tomllib
 import string
+from html import escape
+from zoneinfo import ZoneInfo
 import requests
 import psycopg
 from psycopg.types.json import Jsonb
@@ -47,20 +49,29 @@ def handle(db,update,base):
     m=cb["message"] if cb else update["message"]
     chat=m["chat"]["id"]
     raw=cb["data"] if cb else m.get("text","")
-    cmd,_,arg=raw.partition(" ")
-    cmd=cmd.lstrip("/")
+    parts=raw.split(maxsplit=1)
+    cmd=parts[0].lstrip("/").split("@",1)[0] if parts else "menu"
+    arg=parts[1] if len(parts)>1 else ""
     c=effective_config(db,base)
     keyboard=MENU
+    formatted=False
     if cmd=="stats":
         rows=db.execute("SELECT status,count(*) FROM art GROUP BY status ORDER BY status").fetchall()
         sources=db.execute("SELECT split_part(key,':',1),count(*) FROM art WHERE status='sent' GROUP BY 1").fetchall()
         last=db.execute("SELECT to_timestamp(max(created)) FROM art WHERE status='sent'").fetchone()[0]
-        msg="Publications: "+str(dict(rows))+"\nBy source: "+str(dict(sources))+"\nLast sent: "+str(last)
+        counts=dict(rows)
+        last_text=last.astimezone(ZoneInfo(c["timezone"])).strftime("%d.%m.%Y %H:%M") if last else "Never"
+        msg="<b>📊 Statistics</b>\n\nPublished: <b>"+str(counts.get("sent",0))+"</b>\nUnconfirmed: "+str(counts.get("pending",0))+"\nLast publication: "+escape(last_text)+"\n\n<b>By source</b>\n"+"\n".join(escape(s.title())+": "+str(n) for s,n in sources)
+        formatted=True
     elif cmd=="queue":
         rows=db.execute("SELECT split_part(key,':',1),count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen) AND created >= %s GROUP BY 1",(time.time()-c["max_age_days"]*86400,)).fetchall()
-        msg="Fresh candidates: "+str(dict(rows))
+        msg="<b>🖼 Queue</b>\n\nTotal: <b>"+str(sum(n for _,n in rows))+"</b>\n"+"\n".join(escape(s.title())+": "+str(n)+(" (disabled)" if not c.get(s,{}).get("enabled") else "") for s,n in rows)
+        formatted=True
     elif cmd=="settings":
-        msg="Hours: "+str(c["hours"])+" ("+c["timezone"]+")\nPaused: "+str(c.get("paused",False))+"\nSources: "+str({s:c.get(s,{}).get("enabled",False) for s in SOURCES})+"\nArchive: "+c["archive"]+"\nCaption: "+c["caption"]+"\n\n/hours 9 14 20\n/caption your template\n/source danbooru on\n/reset hours"
+        hours=", ".join(f"{h:02d}:00" for h in c["hours"])
+        sources="\n".join(("🟢 " if c.get(s,{}).get("enabled") else "⚪ ")+s.title() for s in SOURCES)
+        msg="<b>⚙ Settings</b>\n\nStatus: "+("Paused" if c.get("paused") else "Active")+"\nSchedule: <b>"+hours+"</b>\nTimezone: "+escape(c["timezone"])+"\n\n<b>Sources</b>\n"+sources+"\n\n<b>Archive</b>\n<code>"+escape(c["archive"])+"</code>\n\n<b>Caption template</b>\n<pre>"+escape(c["caption"])+"</pre>\n<b>Commands</b>\n/hours 9 14 20\n/caption your template\n/source danbooru on\n/reset hours"
+        formatted=True
     elif cmd=="pause":
         value=not c.get("paused",False)
         save(db,"paused",value)
@@ -77,7 +88,11 @@ def handle(db,update,base):
     elif cmd=="caption":
         if caption_valid(arg):
             save(db,"caption",arg)
-            msg="Caption saved"
+            actual=effective_config(db,base)["caption"]
+            if actual != arg:
+                raise RuntimeError("Caption readback mismatch")
+            msg="<b>✓ Caption saved</b>\n\n<pre>"+escape(actual)+"</pre>\n<b>Preview</b>\n"+escape(actual.format(artist="Example artist",source="danbooru",url="https://example.org/art",key="example:1",date="2026-01-01"))
+            formatted=True
         else:
             msg="Invalid caption. Allowed fields: {artist}, {source}, {url}, {key}, {date}; max 700 UTF-16 units before expansion."
     elif cmd=="source":
@@ -109,7 +124,7 @@ def handle(db,update,base):
                 db.execute("SELECT pg_advisory_unlock(184722,1)")
     else:
         msg="Aemeath administration"
-    api("sendMessage",chat_id=chat,text=msg[:4000],reply_markup=keyboard)
+    api("sendMessage",chat_id=chat,text=msg if formatted else msg[:4000],reply_markup=keyboard,**({"parse_mode":"HTML"} if formatted else {}))
 
 def main():
     logging.basicConfig(level=logging.INFO)
