@@ -27,3 +27,27 @@ def rank(p,created,now,recent):
     except (ValueError,TypeError):
         score=0
     return -max(0,(now-created)/86400)+0.35*math.log1p(score)-2*recent.get(p.get("artist","Unknown"),0)
+
+def commercial_reason(title="",caption="",tags=()):
+    import re
+    import unicodedata
+    from html import unescape
+    def norm(s):
+        return unicodedata.normalize("NFKC",unescape(str(s or ""))).casefold()
+    title=norm(title)
+    caption=norm(caption)
+    tags={norm(t).replace(" ","_") for t in tags}
+    if tags & {"advertisement","merchandise","product_photo","お品書き","商品宣伝","商品宣传","通販告知"}:
+        return "commercial tag"
+    if re.search(r"お品書き|頒布物一覧|通販告知|商品宣传|商品宣傳|周边预售|周邊預售|merch(?:andise)?\s+(?:catalog(?:ue)?|pre[- ]?order|announcement)|price list",title):
+        return "commercial title"
+    if re.search(r"通販予約|通販開始|予約受付|预售|預售|pre[- ]?orders?\s+(?:open|now)",caption) and re.search(r"booth|メロンブックス|通販|商品|merch|shop|store|周边|周邊",caption):
+        return "commercial offer"
+    return None
+
+def work_key(p):
+    import re
+    match=re.search(r"^pixiv:(\d+):\d+$",p["key"])
+    if not match:
+        match=re.search(r"^https://(?:www\.)?pixiv\.net/(?:en/)?artworks/(\d+)(?:[/?#]|$)",p.get("url",""))
+    return "pixiv:"+match.group(1) if match else p["key"]

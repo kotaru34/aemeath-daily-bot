@@ -3,7 +3,7 @@ def initialize(db):
         db.execute("SELECT pg_advisory_xact_lock(184722, 3)")
         db.execute("CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY)")
         versions=db.execute("SELECT version FROM schema_version").fetchall()
-        if versions and versions not in ([(1,)], [(2,)], [(3,)]):
+        if versions and versions not in ([(1,)], [(2,)], [(3,)], [(4,)]):
             raise RuntimeError("Unsupported database schema")
         db.execute("CREATE TABLE IF NOT EXISTS art(sha text PRIMARY KEY, dh text NOT NULL, key text UNIQUE NOT NULL, slot text UNIQUE NOT NULL, status text NOT NULL CHECK(status IN ('pending','sent')), created double precision NOT NULL, message_id bigint)")
         db.execute("CREATE TABLE IF NOT EXISTS seen(key text PRIMARY KEY)")
@@ -16,8 +16,12 @@ def initialize(db):
         db.execute("CREATE TABLE IF NOT EXISTS metrics(day date NOT NULL, name text NOT NULL, count bigint NOT NULL, PRIMARY KEY(day,name))")
         db.execute("CREATE TABLE IF NOT EXISTS art_metadata(sha text PRIMARY KEY REFERENCES art(sha) ON DELETE CASCADE, artist text NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS retry_queue(key text PRIMARY KEY, failures integer NOT NULL, retry_at double precision NOT NULL)")
-        db.execute("DELETE FROM schema_version WHERE version<3")
-        db.execute("INSERT INTO schema_version VALUES (3) ON CONFLICT DO NOTHING")
+        db.execute("CREATE TABLE IF NOT EXISTS blocked_work(key text PRIMARY KEY, reason text NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS publication_payload(sha text PRIMARY KEY REFERENCES art(sha) ON DELETE CASCADE, payload jsonb NOT NULL)")
+        db.execute("INSERT INTO publication_payload SELECT art.sha,queue.payload FROM art JOIN queue USING(key) ON CONFLICT DO NOTHING")
+        db.execute("INSERT INTO blocked_work VALUES ('pixiv:153695301','Confirmed merchandise catalogue') ON CONFLICT DO NOTHING")
+        db.execute("DELETE FROM schema_version WHERE version<4")
+        db.execute("INSERT INTO schema_version VALUES (4) ON CONFLICT DO NOTHING")
 
 def effective_config(db, base):
     import copy

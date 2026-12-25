@@ -9,7 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import warnings
 from db import initialize, effective_config
-from quality import signatures, similar, rank, dhash
+from quality import signatures, similar, rank, dhash, commercial_reason, work_key
 import time
 import tomllib
 from pathlib import Path
@@ -58,7 +58,8 @@ def candidates(c,db):
                     if p.get("rating") != "g" or p.get("is_deleted") or p.get("is_banned") or not p.get("file_url"):
                         continue
                     artist,credit,url=attribution(p)
-                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=url, artist=artist, source=name, credit_source=credit, date=p["created_at"], score=p.get("score",0))
+                    tags=p.get("tag_string_general","").split()+p.get("tag_string_meta","").split()
+                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=url, artist=artist, source=name, credit_source=credit, tags=tags, date=p["created_at"], score=p.get("score",0))
             elif name == "gelbooru":
                 params = {"page":"dapi","s":"post","q":"index","json":1,"limit":100,"tags":s["tag"]+" rating:general"}
                 if not (os.getenv("GELBOORU_API_KEY") and os.getenv("GELBOORU_USER_ID")):
@@ -71,7 +72,7 @@ def candidates(c,db):
                 for p in rows.get("post",[]) if isinstance(rows,dict) else rows:
                     if p.get("rating") not in ("general","g") or not p.get("file_url"):
                         continue
-                    yield dict(key="gelbooru:"+str(p["id"]),image=p["file_url"],url="https://gelbooru.com/index.php?page=post&s=view&id="+str(p["id"]),artist="See source",source=name,date=p["created_at"],score=p.get("score",0))
+                    yield dict(key="gelbooru:"+str(p["id"]),image=p["file_url"],url="https://gelbooru.com/index.php?page=post&s=view&id="+str(p["id"]),artist="See source",source=name,tags=p.get("tags","").split(),date=p["created_at"],score=p.get("score",0))
             else:
                 from pixivpy3 import AppPixivAPI
                 api = AppPixivAPI(timeout=30)
@@ -82,11 +83,16 @@ def candidates(c,db):
                 for p in result.get("illusts",[]):
                     if p.get("x_restrict") != 0 or p.get("sanity_level",99)>4 or p.get("type")!="illust":
                         continue
+                    tags=[v for tag in p.get("tags",[]) for v in (tag.get("name"),tag.get("translated_name")) if v]
+                    reason=commercial_reason(p.get("title"),p.get("caption"),tags)
+                    if reason:
+                        db.execute("INSERT INTO blocked_work VALUES (%s,%s) ON CONFLICT DO NOTHING",("pixiv:"+str(p["id"]),reason))
+                        continue
                     pages = p.get("meta_pages") or [{"image_urls":p.get("meta_single_page",{})}]
                     for i,page in enumerate(pages):
                         u=page["image_urls"].get("original") or page["image_urls"].get("original_image_url")
                         if u:
-                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,date=p.create_date,score=p.get("total_bookmarks",0))
+                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,title=p.get("title",""),description=p.get("caption",""),tags=tags,date=p.create_date,score=p.get("total_bookmarks",0))
             db.execute("INSERT INTO source_health(source,last_ok) VALUES (%s,%s) ON CONFLICT(source) DO UPDATE SET failures=0,last_ok=EXCLUDED.last_ok,retry_at=0,error=NULL",(name,time.time()))
         except Exception as e:
             failures=(health[0] if health else 0)+1
@@ -128,7 +134,19 @@ def download(p,c):
 def metric(db,name):
     db.execute("INSERT INTO metrics VALUES (CURRENT_DATE,%s,1) ON CONFLICT(day,name) DO UPDATE SET count=metrics.count+1",(name,))
 
+def eligible(db,p):
+    key=work_key(p)
+    if db.execute("SELECT 1 FROM blocked_work WHERE key=%s",(key,)).fetchone():
+        return False
+    reason=commercial_reason(p.get("title"),p.get("description"),p.get("tags",[]))
+    if reason:
+        db.execute("INSERT INTO blocked_work VALUES (%s,%s) ON CONFLICT DO NOTHING",(key,reason))
+        return False
+    return "tags" in p
+
 def publish(db,c,p,slot):
+    if not eligible(db,p):
+        return False
     data,im=download(p,c)
     sha=hashlib.sha256(data).hexdigest()
     dh=fingerprint(im)
@@ -154,6 +172,7 @@ def publish(db,c,p,slot):
         db.execute("INSERT INTO art VALUES (%s,%s,%s,%s,%s,%s,%s)",(sha,dh,p["key"],slot,"pending",time.time(),None))
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
         db.execute("INSERT INTO fingerprints VALUES (%s,%s)",(sha,hashes))
+        db.execute("INSERT INTO publication_payload VALUES (%s,%s)",(sha,Jsonb(p)))
         db.execute("INSERT INTO art_metadata VALUES (%s,%s)",(sha,p.get("artist","Unknown")))
     try:
         response=HTTP.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendPhoto",data={"chat_id":c["chat_id"],"caption":caption},files={"photo":("art.jpg",buf.getvalue(),"image/jpeg")},timeout=(10,60))
@@ -209,11 +228,16 @@ def run(c,db,force_slot=None):
     db.execute("DELETE FROM queue WHERE created<%s OR key IN (SELECT key FROM seen)",(cutoff,))
     for p in candidates(c,db):
         try:
+            if not eligible(db,p):
+                continue
             created=date_of(p["date"])
             if cutoff<=created<=time.time():
                 db.execute("INSERT INTO queue(key,created,payload) SELECT %s,%s,%s WHERE NOT EXISTS (SELECT 1 FROM seen WHERE key=%s) ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload",(p["key"],created,Jsonb(p),p["key"]))
         except (ValueError,TypeError,KeyError):
             continue
+    for key,payload in db.execute("SELECT key,payload FROM queue").fetchall():
+        if not eligible(db,payload):
+            db.execute("DELETE FROM queue WHERE key=%s",(key,))
     notify_sources(db,c)
     LOG.info("Queue: %s candidates", db.execute("SELECT count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen)").fetchone()[0])
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
