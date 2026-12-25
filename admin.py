@@ -21,12 +21,47 @@ LOG=logging.getLogger("aemeath.admin")
 SOURCES=("danbooru","gelbooru","pixiv")
 MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"},{"text":"Health","callback_data":"health"}],[{"text":"Moderation","callback_data":"moderation"}]]}
 
+SESSION=requests.Session()
+
+class TelegramError(RuntimeError):
+    def __init__(self,status,description):
+        super().__init__("Telegram API failure: "+str(status))
+        self.status=status
+        self.description=description
+
+def network_detail(exc):
+    # Never stringify exceptions: requests may include the bot token in URLs.
+    pending=[exc]
+    seen=set()
+    details=[]
+    while pending and len(seen)<20:
+        item=pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        code=getattr(item,"errno",None)
+        details.append(type(item).__name__+(" errno="+str(code) if isinstance(code,int) else ""))
+        for child in (getattr(item,"__cause__",None),getattr(item,"__context__",None),getattr(item,"reason",None),*getattr(item,"args",())):
+            if isinstance(child,BaseException):
+                pending.append(child)
+    return " > ".join(details)
+
 def api(method, **payload):
-    r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
-    data=r.json()
-    if not data.get("ok"):
-        raise RuntimeError("Telegram API failure: "+str(r.status_code))
-    return data["result"]
+    # Polling and deletion are safe to retry; sending is not after an ambiguous response.
+    attempts=3 if method in ("getUpdates","deleteMessage","answerCallbackQuery") else 1
+    for attempt in range(attempts):
+        try:
+            r=SESSION.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
+            data=r.json()
+            if not data.get("ok"):
+                raise TelegramError(r.status_code,str(data.get("description","")))
+            return data["result"]
+        except requests.exceptions.RequestException as exc:
+            LOG.warning("Telegram %s network failure: %s",method,network_detail(exc))
+            if attempt+1==attempts:
+                raise
+            time.sleep(2**attempt)
+
 
 def connect():
     return psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,connect_timeout=10,client_encoding="UTF8")
@@ -101,8 +136,13 @@ def moderation(db,cmd,arg,c,chat,cb):
                 try:
                     api("deleteMessage",chat_id=as_text(target),message_id=int(arg))
                     db.execute("UPDATE rejected_post SET deleted=true WHERE sha=%s",(sha,))
-                except Exception:
-                    return "Blocked. Telegram deletion failed or message already removed.",MOD
+                except TelegramError as exc:
+                    if exc.status==400 and "message to delete not found" in exc.description.casefold():
+                        db.execute("UPDATE rejected_post SET deleted=true WHERE sha=%s",(sha,))
+                        return "Blocked. Telegram message is already absent.",MOD
+                    return "Blocked. Telegram deletion rejected (HTTP "+str(exc.status)+").",MOD
+                except requests.exceptions.RequestException:
+                    return "Blocked. Telegram deletion outcome unknown; retry from Recent posts.",MOD
             return "Work blocked. "+("Telegram deletion confirmed." if cmd=="rejectdelete" else "Telegram post unchanged."),MOD
         finally:
             db.execute("SELECT pg_advisory_unlock(184722,1)")
@@ -234,7 +274,15 @@ def handle(db,update,base):
                 db.execute("SELECT pg_advisory_unlock(184722,1)")
     else:
         msg="Aemeath administration"
-    api("sendMessage",chat_id=chat,text=msg if formatted else msg[:4000],reply_markup=keyboard,**({"parse_mode":"HTML"} if formatted else {}))
+    try:
+        api("sendMessage",chat_id=chat,text=msg if formatted else msg[:4000],reply_markup=keyboard,**({"parse_mode":"HTML"} if formatted else {}))
+    except requests.exceptions.RequestException:
+        LOG.warning("Action %s completed; response delivery unknown",cmd)
+        # A separate status notification is safe; never replay the action itself.
+        try:
+            api("sendMessage",chat_id=chat,text="Action completed; original response delivery uncertain.\n"+(msg if not formatted else "Open the menu to refresh.")[:3500],reply_markup=keyboard)
+        except Exception:
+            LOG.warning("Action status notification unavailable")
 
 def main():
     logging.basicConfig(level=logging.INFO)
@@ -259,7 +307,10 @@ def main():
                             continue
                         try:
                             if "callback_query" in update:
-                                api("answerCallbackQuery",callback_query_id=update["callback_query"]["id"])
+                                try:
+                                    api("answerCallbackQuery",callback_query_id=update["callback_query"]["id"])
+                                except Exception:
+                                    LOG.warning("Callback acknowledgement unavailable; continuing action")
                             with open("/etc/aemeath/config.toml","rb") as f:
                                 base=tomllib.load(f)
                             handle(db,update,base)
