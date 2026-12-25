@@ -1,0 +1,19 @@
+[Unit]
+Description=Aemeath daily fan art
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=aemeath
+Group=aemeath
+EnvironmentFile=/etc/aemeath/secrets.env
+ExecStart=/opt/aemeath/.venv/bin/python /opt/aemeath/bot.py run
+StateDirectory=aemeath
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aemeath
+UMask=0077
+MemoryMax=384M
+TimeoutStartSec=10min
