@@ -1,0 +1,148 @@
+"""Private Telegram administration. No public commands or credential editing."""
+import logging
+import os
+import time
+import tomllib
+import string
+import requests
+import psycopg
+from psycopg.types.json import Jsonb
+from db import initialize, effective_config
+from bot import run
+
+LOG=logging.getLogger("aemeath.admin")
+SOURCES=("danbooru","gelbooru","pixiv")
+MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"}]]}
+
+def api(method, **payload):
+    r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
+    data=r.json()
+    if not data.get("ok"):
+        raise RuntimeError("Telegram API failure: "+str(r.status_code))
+    return data["result"]
+
+def connect():
+    return psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,connect_timeout=10)
+
+def save(db,key,value):
+    db.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(key,Jsonb(value)))
+
+def authorized(update, admins):
+    m=update.get("message") or update.get("callback_query",{}).get("message") or {}
+    actor=(update.get("callback_query") or m).get("from",{})
+    return m.get("chat",{}).get("type")=="private" and actor.get("id") in admins and m["chat"]["id"]==actor["id"]
+
+def caption_valid(value):
+    fields={"artist","source","url","key","date"}
+    try:
+        for _,field,spec,conversion in string.Formatter().parse(value):
+            if field is not None and (field not in fields or spec or conversion):
+                return False
+        return bool(value) and len(value.encode("utf-16-le"))//2<=700
+    except ValueError:
+        return False
+
+def handle(db,update,base):
+    cb=update.get("callback_query")
+    m=cb["message"] if cb else update["message"]
+    chat=m["chat"]["id"]
+    raw=cb["data"] if cb else m.get("text","")
+    cmd,_,arg=raw.partition(" ")
+    cmd=cmd.lstrip("/")
+    c=effective_config(db,base)
+    keyboard=MENU
+    if cmd=="stats":
+        rows=db.execute("SELECT status,count(*) FROM art GROUP BY status ORDER BY status").fetchall()
+        sources=db.execute("SELECT split_part(key,':',1),count(*) FROM art WHERE status='sent' GROUP BY 1").fetchall()
+        last=db.execute("SELECT to_timestamp(max(created)) FROM art WHERE status='sent'").fetchone()[0]
+        msg="Publications: "+str(dict(rows))+"\nBy source: "+str(dict(sources))+"\nLast sent: "+str(last)
+    elif cmd=="queue":
+        rows=db.execute("SELECT split_part(key,':',1),count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen) AND created >= %s GROUP BY 1",(time.time()-c["max_age_days"]*86400,)).fetchall()
+        msg="Fresh candidates: "+str(dict(rows))
+    elif cmd=="settings":
+        msg="Hours: "+str(c["hours"])+" ("+c["timezone"]+")\nPaused: "+str(c.get("paused",False))+"\nSources: "+str({s:c.get(s,{}).get("enabled",False) for s in SOURCES})+"\nArchive: "+c["archive"]+"\nCaption: "+c["caption"]+"\n\n/hours 9 14 20\n/caption your template\n/source danbooru on\n/reset hours"
+    elif cmd=="pause":
+        value=not c.get("paused",False)
+        save(db,"paused",value)
+        msg="Automatic posting "+("paused" if value else "resumed")
+    elif cmd=="hours":
+        try:
+            hours=sorted(set(map(int,arg.split())))
+            if not hours or any(h<0 or h>23 for h in hours):
+                raise ValueError()
+            save(db,"hours",hours)
+            msg="Hours saved: "+str(hours)
+        except ValueError:
+            msg="Usage: /hours 9 14 20"
+    elif cmd=="caption":
+        if caption_valid(arg):
+            save(db,"caption",arg)
+            msg="Caption saved"
+        else:
+            msg="Invalid caption. Allowed fields: {artist}, {source}, {url}, {key}, {date}; max 700 UTF-16 units before expansion."
+    elif cmd=="source":
+        parts=arg.split()
+        if len(parts)==2 and parts[0] in SOURCES and parts[1] in ("on","off") and parts[0] in base:
+            save(db,parts[0],parts[1]=="on")
+            msg="Source updated. Credentials must be configured on the host."
+        else:
+            msg="Usage: /source danbooru on"
+    elif cmd=="reset":
+        if arg in ("hours","caption","paused",*SOURCES):
+            db.execute("DELETE FROM settings WHERE key=%s",(arg,))
+            msg="Restored file default"
+        else:
+            msg="Usage: /reset hours"
+    elif cmd=="confirm":
+        msg="Publish one extra image now, outside the schedule?"
+        keyboard={"inline_keyboard":[[{"text":"Confirm","callback_data":"publish"},{"text":"Cancel","callback_data":"menu"}]]}
+    elif cmd=="publish" and cb:
+        if not db.execute("SELECT pg_try_advisory_lock(184722,1)").fetchone()[0]:
+            msg="Publisher busy. Try again later."
+        else:
+            try:
+                slot="manual-"+str(cb["id"])
+                run(c,db,force_slot=slot)
+                row=db.execute("SELECT status FROM art WHERE slot=%s",(slot,)).fetchone()
+                msg="Publication: "+(row[0] if row else "no eligible image or rejected")
+            finally:
+                db.execute("SELECT pg_advisory_unlock(184722,1)")
+    else:
+        msg="Aemeath administration"
+    api("sendMessage",chat_id=chat,text=msg[:4000],reply_markup=keyboard)
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    admins={int(x) for x in os.environ.get("ADMIN_IDS","").replace(","," ").split()}
+    if not admins or any(x<=0 for x in admins):
+        raise SystemExit("Set ADMIN_IDS to trusted numeric Telegram user IDs")
+    while True:
+        try:
+            with connect() as db:
+                if not db.execute("SELECT pg_try_advisory_lock(184722,2)").fetchone()[0]:
+                    raise RuntimeError("Another admin poller is active")
+                initialize(db)
+                row=db.execute("SELECT value FROM admin_state WHERE key='offset'").fetchone()
+                offset=row[0] if row else 0
+                while True:
+                    updates=api("getUpdates",offset=offset,timeout=30,allowed_updates=["message","callback_query"])
+                    for update in updates:
+                        offset=update["update_id"]+1
+                        # Consume before side effects: never replay a manual publication after a crash.
+                        db.execute("INSERT INTO admin_state VALUES ('offset',%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(offset,))
+                        if not authorized(update,admins):
+                            continue
+                        try:
+                            if "callback_query" in update:
+                                api("answerCallbackQuery",callback_query_id=update["callback_query"]["id"])
+                            with open("/etc/aemeath/config.toml","rb") as f:
+                                base=tomllib.load(f)
+                            handle(db,update,base)
+                        except Exception as e:
+                            LOG.warning("Admin action failed: %s",type(e).__name__)
+        except Exception as e:
+            LOG.warning("Admin connection failed: %s",type(e).__name__)
+            time.sleep(10)
+
+if __name__=="__main__":
+    main()

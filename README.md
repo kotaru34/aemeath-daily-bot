@@ -35,3 +35,7 @@ systemctl disable --now aemeath.timer
 ```
 
 Ambiguous Telegram outcomes remain pending permanently to avoid duplicate sends. Inspect pending records before manually changing state. No image is guaranteed in every slot. Source failures are isolated; candidates are persisted in PostgreSQL before publication. Existing SQLite deployments require an explicit history migration before enabling the timer; do not start against an empty database if posts already exist. dHash is heuristic, not robust against arbitrary cropping or edits. The implementation has not yet been validated against live APIs or a real Telegram channel.
+
+## Private Telegram administration
+
+Add ADMIN_IDS=123456789 to /etc/aemeath/secrets.env (your numeric Telegram user ID, not channel ID). Multiple IDs may be comma-separated. Enable with systemctl enable --now aemeath-admin.service. Open the bot privately and send /start. Settings overrides are persisted in PostgreSQL; /reset hours (or caption, paused, source name) restores file defaults. Pause affects automatic posting only. Publish now requires confirmation and uses a separate slot. Archive path and credentials remain host-managed. Stop the admin service before downgrading schema version 2. Never run another getUpdates consumer with the same token.

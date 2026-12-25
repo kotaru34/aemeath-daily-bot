@@ -7,7 +7,7 @@ import os
 import psycopg
 from psycopg.types.json import Jsonb
 import warnings
-from db import initialize
+from db import initialize, effective_config
 import time
 import tomllib
 from pathlib import Path
@@ -140,7 +140,7 @@ def publish(db,c,p,slot):
         LOG.warning("Telegram outcome unknown: %s",type(e).__name__)
     return True
 
-def run(c,db):
+def run(c,db,force_slot=None):
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
     cutoff=time.time()-c["max_age_days"]*86400
     db.execute("DELETE FROM queue WHERE created<%s OR key IN (SELECT key FROM seen)",(cutoff,))
@@ -153,12 +153,12 @@ def run(c,db):
             continue
     LOG.info("Queue: %s candidates", db.execute("SELECT count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen)").fetchone()[0])
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
-    if now.hour not in c["hours"]:
+    if not force_slot and (c.get("paused") or now.hour not in c["hours"]):
         return
-    slot=now.strftime("%Y-%m-%d-%H")
+    slot=force_slot or now.strftime("%Y-%m-%d-%H")
     if db.execute("SELECT 1 FROM art WHERE slot=%s",(slot,)).fetchone():
         return
-    for p, in db.execute("SELECT payload FROM queue WHERE key NOT IN (SELECT key FROM seen) ORDER BY created DESC LIMIT 20"):
+    for p, in db.execute("SELECT payload FROM queue WHERE key NOT IN (SELECT key FROM seen) AND split_part(key, ':', 1)=ANY(%s) ORDER BY created DESC LIMIT 20",([s for s in ("danbooru","gelbooru","pixiv") if c.get(s,{}).get("enabled")],)):
 
         try:
             if publish(db,c,p,slot):
@@ -180,6 +180,7 @@ def main():
             LOG.info("Another worker is active")
             return
         initialize(db)
+        c=effective_config(db,c)
         if args.command=="stats":
             print("Posts:",db.execute("SELECT status,count(*) FROM art GROUP BY status").fetchall())
             print("Seen:",db.execute("SELECT count(*) FROM seen").fetchone()[0])

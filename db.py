@@ -1,11 +1,26 @@
 def initialize(db):
     with db.transaction():
         db.execute("CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY)")
+        db.execute("SELECT pg_advisory_xact_lock(184722, 3)")
         versions=db.execute("SELECT version FROM schema_version").fetchall()
-        if versions and versions != [(1,)]:
+        if versions and versions not in ([(1,)], [(2,)]):
             raise RuntimeError("Unsupported database schema")
         db.execute("CREATE TABLE IF NOT EXISTS art(sha text PRIMARY KEY, dh text NOT NULL, key text UNIQUE NOT NULL, slot text UNIQUE NOT NULL, status text NOT NULL CHECK(status IN ('pending','sent')), created double precision NOT NULL, message_id bigint)")
         db.execute("CREATE TABLE IF NOT EXISTS seen(key text PRIMARY KEY)")
         db.execute("CREATE TABLE IF NOT EXISTS queue(key text PRIMARY KEY, created double precision NOT NULL, payload jsonb NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS queue_created ON queue(created DESC)")
-        db.execute("INSERT INTO schema_version VALUES (1) ON CONFLICT DO NOTHING")
+        db.execute("CREATE TABLE IF NOT EXISTS settings(key text PRIMARY KEY, value jsonb NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS admin_state(key text PRIMARY KEY, value bigint NOT NULL)")
+        db.execute("DELETE FROM schema_version WHERE version=1")
+        db.execute("INSERT INTO schema_version VALUES (2) ON CONFLICT DO NOTHING")
+
+def effective_config(db, base):
+    import copy
+    c=copy.deepcopy(base)
+    for key,value in db.execute("SELECT key,value FROM settings"):
+        if key in ("hours","caption","paused"):
+            c[key]=value
+        elif key in ("danbooru","gelbooru","pixiv"):
+            c.setdefault(key,{})["enabled"]=value
+    return c
+

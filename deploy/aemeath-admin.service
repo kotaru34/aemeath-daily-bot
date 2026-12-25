@@ -1,0 +1,22 @@
+[Unit]
+Description=Aemeath Telegram administration
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=10
+User=aemeath
+Group=aemeath
+EnvironmentFile=/etc/aemeath/secrets.env
+ExecStart=/opt/aemeath/.venv/bin/python /opt/aemeath/admin.py
+StateDirectory=aemeath
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aemeath
+UMask=0077
+MemoryMax=384M
+[Install]
+WantedBy=multi-user.target
