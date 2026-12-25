@@ -15,7 +15,7 @@ from bot import run
 
 LOG=logging.getLogger("aemeath.admin")
 SOURCES=("danbooru","gelbooru","pixiv")
-MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"}]]}
+MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"},{"text":"Health","callback_data":"health"}]]}
 
 def api(method, **payload):
     r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
@@ -72,6 +72,13 @@ def handle(db,update,base):
         counts={as_text(s):n for s,n in rows}
         last_text=last.astimezone(ZoneInfo(c["timezone"])).strftime("%d.%m.%Y %H:%M") if last else "Never"
         msg="<b>📊 Statistics</b>\n\nPublished: <b>"+str(counts.get("sent",0))+"</b>\nUnconfirmed: "+str(counts.get("pending",0))+"\nLast publication: "+escape(last_text)+"\n\n<b>By source</b>\n"+"\n".join(escape(as_text(s).title())+": "+str(n) for s,n in sources)
+        periods=db.execute("SELECT count(*) FILTER (WHERE created>%s),count(*) FILTER (WHERE created>%s),count(*) FILTER (WHERE created>%s) FROM art WHERE status='sent'",(time.time()-86400,time.time()-604800,time.time()-2592000)).fetchone()
+        duplicates=db.execute("SELECT coalesce(sum(count),0) FROM metrics WHERE name='duplicate'").fetchone()[0]
+        msg+="\n\n<b>Last 24h / 7d / 30d</b>\n"+ " / ".join(map(str,periods))+"\nDuplicates rejected: "+str(duplicates)
+        formatted=True
+    elif cmd=="health":
+        rows=db.execute("SELECT source,failures,last_ok,error FROM source_health ORDER BY source").fetchall()
+        msg="<b>Source health</b>\n\n"+"\n".join(escape(as_text(s))+": "+("OK" if not n else str(n)+" failures ("+escape(as_text(err))+")") for s,n,_,err in rows)
         formatted=True
     elif cmd=="queue":
         rows=db.execute("SELECT split_part(key,':',1),count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen) AND created >= %s GROUP BY 1",(time.time()-c["max_age_days"]*86400,)).fetchall()

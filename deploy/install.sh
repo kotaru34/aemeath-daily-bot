@@ -6,7 +6,7 @@ apt-get install -y python3 python3-venv ca-certificates
 id aemeath >/dev/null 2>&1 || useradd --system --home /var/lib/aemeath --shell /usr/sbin/nologin aemeath
 install -d /opt/aemeath /etc/aemeath
 install -d -o aemeath -g aemeath -m 750 /var/lib/aemeath
-install -m 644 bot.py db.py admin.py requirements.txt /opt/aemeath/
+install -m 644 bot.py db.py admin.py quality.py requirements.txt /opt/aemeath/
 python3 -m venv /opt/aemeath/.venv
 /opt/aemeath/.venv/bin/pip install -r /opt/aemeath/requirements.txt
 test -e /etc/aemeath/config.toml || install -m 644 config.example.toml /etc/aemeath/config.toml

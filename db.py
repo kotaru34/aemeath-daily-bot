@@ -1,9 +1,9 @@
 def initialize(db):
     with db.transaction():
-        db.execute("CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY)")
         db.execute("SELECT pg_advisory_xact_lock(184722, 3)")
+        db.execute("CREATE TABLE IF NOT EXISTS schema_version(version integer PRIMARY KEY)")
         versions=db.execute("SELECT version FROM schema_version").fetchall()
-        if versions and versions not in ([(1,)], [(2,)]):
+        if versions and versions not in ([(1,)], [(2,)], [(3,)]):
             raise RuntimeError("Unsupported database schema")
         db.execute("CREATE TABLE IF NOT EXISTS art(sha text PRIMARY KEY, dh text NOT NULL, key text UNIQUE NOT NULL, slot text UNIQUE NOT NULL, status text NOT NULL CHECK(status IN ('pending','sent')), created double precision NOT NULL, message_id bigint)")
         db.execute("CREATE TABLE IF NOT EXISTS seen(key text PRIMARY KEY)")
@@ -11,8 +11,13 @@ def initialize(db):
         db.execute("CREATE INDEX IF NOT EXISTS queue_created ON queue(created DESC)")
         db.execute("CREATE TABLE IF NOT EXISTS settings(key text PRIMARY KEY, value jsonb NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS admin_state(key text PRIMARY KEY, value bigint NOT NULL)")
-        db.execute("DELETE FROM schema_version WHERE version=1")
-        db.execute("INSERT INTO schema_version VALUES (2) ON CONFLICT DO NOTHING")
+        db.execute("CREATE TABLE IF NOT EXISTS fingerprints(sha text PRIMARY KEY REFERENCES art(sha) ON DELETE CASCADE, hashes text[] NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS source_health(source text PRIMARY KEY, failures integer NOT NULL DEFAULT 0, last_ok double precision, retry_at double precision NOT NULL DEFAULT 0, error text)")
+        db.execute("CREATE TABLE IF NOT EXISTS metrics(day date NOT NULL, name text NOT NULL, count bigint NOT NULL, PRIMARY KEY(day,name))")
+        db.execute("CREATE TABLE IF NOT EXISTS art_metadata(sha text PRIMARY KEY REFERENCES art(sha) ON DELETE CASCADE, artist text NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS retry_queue(key text PRIMARY KEY, failures integer NOT NULL, retry_at double precision NOT NULL)")
+        db.execute("DELETE FROM schema_version WHERE version<3")
+        db.execute("INSERT INTO schema_version VALUES (3) ON CONFLICT DO NOTHING")
 
 def effective_config(db, base):
     import copy

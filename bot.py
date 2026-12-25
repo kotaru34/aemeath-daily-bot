@@ -8,6 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import warnings
 from db import initialize, effective_config
+from quality import signatures, similar, rank
 import time
 import tomllib
 from pathlib import Path
@@ -27,10 +28,13 @@ def get(url, **kwargs):
     r.raise_for_status()
     return r
 
-def candidates(c):
+def candidates(c,db):
     for name in ("danbooru", "gelbooru", "pixiv"):
         s = c.get(name, {})
         if not s.get("enabled"):
+            continue
+        health=db.execute("SELECT failures,retry_at FROM source_health WHERE source=%s",(name,)).fetchone()
+        if health and health[1]>time.time():
             continue
         try:
             if name == "danbooru":
@@ -39,7 +43,7 @@ def candidates(c):
                 for p in rows:
                     if p.get("rating") != "g" or p.get("is_deleted") or p.get("is_banned") or not p.get("file_url"):
                         continue
-                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=p.get("source") if str(p.get("source","")).startswith("https://") else "https://danbooru.donmai.us/posts/"+str(p["id"]), artist=p.get("tag_string_artist") or "Unknown", source=name, date=p["created_at"])
+                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=p.get("source") if str(p.get("source","")).startswith("https://") else "https://danbooru.donmai.us/posts/"+str(p["id"]), artist=p.get("tag_string_artist") or "Unknown", source=name, date=p["created_at"], score=p.get("score",0))
             elif name == "gelbooru":
                 params = {"page":"dapi","s":"post","q":"index","json":1,"limit":100,"tags":s["tag"]+" rating:general"}
                 if os.getenv("GELBOORU_API_KEY"):
@@ -48,12 +52,14 @@ def candidates(c):
                 for p in rows.get("post",[]) if isinstance(rows,dict) else rows:
                     if p.get("rating") not in ("general","g") or not p.get("file_url"):
                         continue
-                    yield dict(key="gelbooru:"+str(p["id"]),image=p["file_url"],url="https://gelbooru.com/index.php?page=post&s=view&id="+str(p["id"]),artist="See source",source=name,date=p["created_at"])
+                    yield dict(key="gelbooru:"+str(p["id"]),image=p["file_url"],url="https://gelbooru.com/index.php?page=post&s=view&id="+str(p["id"]),artist="See source",source=name,date=p["created_at"],score=p.get("score",0))
             else:
                 from pixivpy3 import AppPixivAPI
                 api = AppPixivAPI()
                 api.auth(refresh_token=os.environ["PIXIV_REFRESH_TOKEN"])
                 result = api.search_illust(s["tag"],search_target="exact_match_for_tags",sort="date_desc")
+                if result.get("error"):
+                    raise RuntimeError("Pixiv API error")
                 for p in result.get("illusts",[]):
                     if p.get("x_restrict") != 0 or p.get("sanity_level",99)>4 or p.get("type")!="illust":
                         continue
@@ -61,8 +67,11 @@ def candidates(c):
                     for i,page in enumerate(pages):
                         u=page["image_urls"].get("original") or page["image_urls"].get("original_image_url")
                         if u:
-                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,date=p.create_date)
+                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,date=p.create_date,score=p.get("total_bookmarks",0))
+            db.execute("INSERT INTO source_health(source,last_ok) VALUES (%s,%s) ON CONFLICT(source) DO UPDATE SET failures=0,last_ok=EXCLUDED.last_ok,retry_at=0,error=NULL",(name,time.time()))
         except Exception as e:
+            failures=(health[0] if health else 0)+1
+            db.execute("INSERT INTO source_health(source,failures,retry_at,error) VALUES (%s,%s,%s,%s) ON CONFLICT(source) DO UPDATE SET failures=EXCLUDED.failures,retry_at=EXCLUDED.retry_at,error=EXCLUDED.error",(name,failures,time.time()+min(21600,900*2**min(failures-1,5)),type(e).__name__))
             LOG.warning("Source %s failed: %s",name,type(e).__name__)
 
 def date_of(s):
@@ -99,12 +108,17 @@ def download(p,c):
     im=ImageOps.exif_transpose(im).convert("RGB")
     return bytes(data),im
 
+def metric(db,name):
+    db.execute("INSERT INTO metrics VALUES (CURRENT_DATE,%s,1) ON CONFLICT(day,name) DO UPDATE SET count=metrics.count+1",(name,))
+
 def publish(db,c,p,slot):
     data,im=download(p,c)
     sha=hashlib.sha256(data).hexdigest()
     dh=fingerprint(im)
-    if duplicate(db,sha,dh,c["hash_distance"]):
+    hashes=signatures(im)
+    if duplicate(db,sha,dh,c["hash_distance"]) or any(similar(hashes,h) for h, in db.execute("SELECT hashes FROM fingerprints")):
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
+        metric(db,"duplicate")
         return False
     caption=c["caption"].format(**p)
     if len(caption.encode("utf-16-le"))//2>1024:
@@ -122,6 +136,8 @@ def publish(db,c,p,slot):
     with db.transaction():
         db.execute("INSERT INTO art VALUES (%s,%s,%s,%s,%s,%s,%s)",(sha,dh,p["key"],slot,"pending",time.time(),None))
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
+        db.execute("INSERT INTO fingerprints VALUES (%s,%s)",(sha,hashes))
+        db.execute("INSERT INTO art_metadata VALUES (%s,%s)",(sha,p.get("artist","Unknown")))
     try:
         response=HTTP.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendPhoto",data={"chat_id":c["chat_id"],"caption":caption},files={"photo":("art.jpg",buf.getvalue(),"image/jpeg")},timeout=(10,60))
         result=response.json()
@@ -133,6 +149,10 @@ def publish(db,c,p,slot):
                 db.execute("DELETE FROM art WHERE sha=%s",(sha,))
                 db.execute("DELETE FROM seen WHERE key=%s",(p["key"],))
             archive.unlink(missing_ok=True)
+            if response.status_code==429:
+                delay=max(60,min(86400,int(result.get("parameters",{}).get("retry_after",60))))
+                db.execute("INSERT INTO admin_state VALUES ('telegram_retry',%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(int(time.time())+delay,))
+            metric(db,"telegram_rejected")
             LOG.warning("Telegram rejected post: HTTP %s",response.status_code)
         else:
             LOG.warning("Telegram outcome unknown; reserved to prevent duplicates")
@@ -144,7 +164,7 @@ def run(c,db,force_slot=None):
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
     cutoff=time.time()-c["max_age_days"]*86400
     db.execute("DELETE FROM queue WHERE created<%s OR key IN (SELECT key FROM seen)",(cutoff,))
-    for p in candidates(c):
+    for p in candidates(c,db):
         try:
             created=date_of(p["date"])
             if cutoff<=created<=time.time():
@@ -158,12 +178,19 @@ def run(c,db,force_slot=None):
     slot=force_slot or now.strftime("%Y-%m-%d-%H")
     if db.execute("SELECT 1 FROM art WHERE slot=%s",(slot,)).fetchone():
         return
-    for p, in db.execute("SELECT payload FROM queue WHERE key NOT IN (SELECT key FROM seen) AND split_part(key, ':', 1)=ANY(%s) ORDER BY created DESC LIMIT 20",([s for s in ("danbooru","gelbooru","pixiv") if c.get(s,{}).get("enabled")],)):
+    cooldown=db.execute("SELECT value FROM admin_state WHERE key='telegram_retry'").fetchone()
+    if cooldown and cooldown[0]>time.time():
+        return
+    recent=dict(db.execute("SELECT artist,count(*) FROM art_metadata JOIN art USING(sha) WHERE status='sent' AND created>%s GROUP BY artist",(time.time()-7*86400,)).fetchall())
+    rows=db.execute("SELECT payload,created FROM queue WHERE key NOT IN (SELECT key FROM seen) AND split_part(key, ':', 1)=ANY(%s) AND NOT EXISTS (SELECT 1 FROM retry_queue r WHERE r.key=queue.key AND r.retry_at>%s) ORDER BY created DESC LIMIT 100",([s for s in ("danbooru","gelbooru","pixiv") if c.get(s,{}).get("enabled")],time.time())).fetchall()
+    for p,created in sorted(rows,key=lambda row:rank(row[0],row[1],time.time(),recent),reverse=True)[:20]:
 
         try:
             if publish(db,c,p,slot):
                 break
         except Exception as e:
+            db.execute("INSERT INTO retry_queue VALUES (%s,1,%s) ON CONFLICT(key) DO UPDATE SET failures=retry_queue.failures+1,retry_at=%s",(p["key"],time.time()+3600,time.time()+3600))
+            metric(db,"candidate_failed")
             LOG.warning("Candidate %s failed: %s",p["key"],type(e).__name__)
 
 def main():
