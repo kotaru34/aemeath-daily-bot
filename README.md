@@ -39,3 +39,13 @@ Ambiguous Telegram outcomes remain pending permanently to avoid duplicate sends.
 ## Private Telegram administration
 
 Add ADMIN_IDS=123456789 to /etc/aemeath/secrets.env (your numeric Telegram user ID, not channel ID). Multiple IDs may be comma-separated. Enable with systemctl enable --now aemeath-admin.service. Open the bot privately and send /start. Settings overrides are persisted in PostgreSQL; /reset hours (or caption, paused, source name) restores file defaults. Pause affects automatic posting only. Publish now requires confirmation and uses a separate slot. Archive path and credentials remain host-managed. Stop the admin service before downgrading schema version 2. Never run another getUpdates consumer with the same token.
+
+## Source diagnostics and alerts
+
+Configure GELBOORU_API_KEY and GELBOORU_USER_ID, or PIXIV_REFRESH_TOKEN, in /etc/aemeath/secrets.env. Keep sources disabled until a probe succeeds. Use the actual configured character tag for each provider.
+
+    sudo systemd-run --wait --pipe --uid=aemeath -p EnvironmentFile=/etc/aemeath/secrets.env /opt/aemeath/.venv/bin/python /opt/aemeath/bot.py --source gelbooru check-source
+
+Repeat with pixiv. Probes fetch metadata and up to five sample images, never publish. A busy publisher may prevent the probe. Enable via /source gelbooru on or /source pixiv on after success. Three consecutive source failures trigger a private admin alert, repeated at most daily after successful delivery, with recovery notification. Crop hashes are heuristic, not guaranteed recognition. Existing hashes remain compatible.
+
+Integration tests require a disposable PostgreSQL database via TEST_DATABASE_URL. CI uses PostgreSQL 18.

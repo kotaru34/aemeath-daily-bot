@@ -8,7 +8,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import warnings
 from db import initialize, effective_config
-from quality import signatures, similar, rank
+from quality import signatures, similar, rank, dhash
 import time
 import tomllib
 from pathlib import Path
@@ -46,16 +46,20 @@ def candidates(c,db):
                     yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=p.get("source") if str(p.get("source","")).startswith("https://") else "https://danbooru.donmai.us/posts/"+str(p["id"]), artist=p.get("tag_string_artist") or "Unknown", source=name, date=p["created_at"], score=p.get("score",0))
             elif name == "gelbooru":
                 params = {"page":"dapi","s":"post","q":"index","json":1,"limit":100,"tags":s["tag"]+" rating:general"}
+                if not (os.getenv("GELBOORU_API_KEY") and os.getenv("GELBOORU_USER_ID")):
+                    raise RuntimeError("Gelbooru credentials missing")
                 if os.getenv("GELBOORU_API_KEY"):
                     params.update(api_key=os.environ["GELBOORU_API_KEY"],user_id=os.environ["GELBOORU_USER_ID"])
                 rows = get("https://gelbooru.com/index.php",params=params).json()
+                if not isinstance(rows,(dict,list)) or (isinstance(rows,dict) and ("error" in rows or "success" in rows and not rows["success"])):
+                    raise RuntimeError("Gelbooru API error")
                 for p in rows.get("post",[]) if isinstance(rows,dict) else rows:
                     if p.get("rating") not in ("general","g") or not p.get("file_url"):
                         continue
                     yield dict(key="gelbooru:"+str(p["id"]),image=p["file_url"],url="https://gelbooru.com/index.php?page=post&s=view&id="+str(p["id"]),artist="See source",source=name,date=p["created_at"],score=p.get("score",0))
             else:
                 from pixivpy3 import AppPixivAPI
-                api = AppPixivAPI()
+                api = AppPixivAPI(timeout=30)
                 api.auth(refresh_token=os.environ["PIXIV_REFRESH_TOKEN"])
                 result = api.search_illust(s["tag"],search_target="exact_match_for_tags",sort="date_desc")
                 if result.get("error"):
@@ -81,9 +85,7 @@ def date_of(s):
         return dt.datetime.strptime(s,"%a %b %d %H:%M:%S %z %Y").timestamp()
 
 def fingerprint(im):
-    im = ImageOps.grayscale(im).resize((9,8),Image.Resampling.LANCZOS)
-    px=list(im.getdata())
-    return format(sum((px[y*9+x]>px[y*9+x+1]) << (y*8+x) for y in range(8) for x in range(8)),"016x")
+    return dhash(im)
 
 def duplicate(db, sha, dh, distance):
     return any(s==sha or (int(h,16)^int(dh,16)).bit_count()<=distance for s,h in db.execute("SELECT sha,dh FROM art"))
@@ -91,7 +93,7 @@ def duplicate(db, sha, dh, distance):
 def download(p,c):
     headers={"Referer":"https://www.pixiv.net/"} if p["source"]=="pixiv" else {}
     u=urlparse(p["image"])
-    allowed={"danbooru":("donmai.us",),"gelbooru":("gelbooru.com",),"pixiv":("pximg.net",)}[p["source"]]
+    allowed={"danbooru":("donmai.us",),"gelbooru":("gelbooru.com","gelbooru.net"),"pixiv":("pximg.net",)}[p["source"]]
     if u.scheme!="https" or u.username or u.password or u.port not in (None,443) or not any(u.hostname==h or (u.hostname or "").endswith("."+h) for h in allowed):
         raise ValueError("HTTPS required")
     with get(p["image"],stream=True,headers=headers,allow_redirects=False) as r:
@@ -160,6 +162,32 @@ def publish(db,c,p,slot):
         LOG.warning("Telegram outcome unknown: %s",type(e).__name__)
     return True
 
+def notify_sources(db,c):
+    for source,failures in db.execute("SELECT source,failures FROM source_health"):
+        if not c.get(source,{}).get("enabled"):
+            continue
+        for raw in os.getenv("ADMIN_IDS","").replace(","," ").split():
+            if not raw.isdecimal():
+                continue
+            key="source_alert:"+source+":"+raw
+            row=db.execute("SELECT value FROM admin_state WHERE key=%s",(key,)).fetchone()
+            last=row[0] if row else 0
+            now=int(time.time())
+            if failures>=3 and (not last or now-last>=86400):
+                message=f"Source {source}: {failures} consecutive failures. See Health."
+                value=now
+            elif failures==0 and last:
+                message=f"Source {source}: recovered."
+                value=0
+            else:
+                continue
+            try:
+                response=HTTP.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendMessage",json={"chat_id":int(raw),"text":message},timeout=(5,10))
+                if response.json().get("ok"):
+                    db.execute("INSERT INTO admin_state VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(key,value))
+            except Exception as e:
+                LOG.warning("Source alert failed: %s",type(e).__name__)
+
 def run(c,db,force_slot=None):
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
     cutoff=time.time()-c["max_age_days"]*86400
@@ -171,6 +199,7 @@ def run(c,db,force_slot=None):
                 db.execute("INSERT INTO queue(key,created,payload) SELECT %s,%s,%s WHERE NOT EXISTS (SELECT 1 FROM seen WHERE key=%s) ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload",(p["key"],created,Jsonb(p),p["key"]))
         except (ValueError,TypeError,KeyError):
             continue
+    notify_sources(db,c)
     LOG.info("Queue: %s candidates", db.execute("SELECT count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen)").fetchone()[0])
     now=dt.datetime.now(ZoneInfo(c["timezone"]))
     if not force_slot and (c.get("paused") or now.hour not in c["hours"]):
@@ -196,7 +225,8 @@ def run(c,db,force_slot=None):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--config",default="/etc/aemeath/config.toml")
-    parser.add_argument("command",choices=["run","stats"],default="run",nargs="?")
+    parser.add_argument("--source",choices=["danbooru","gelbooru","pixiv"])
+    parser.add_argument("command",choices=["run","stats","check-source"],default="run",nargs="?")
     args=parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     with open(args.config,"rb") as f:
@@ -208,6 +238,25 @@ def main():
             return
         initialize(db)
         c=effective_config(db,c)
+        if args.command=="check-source":
+            if not args.source:
+                parser.error("check-source requires --source")
+            for name in ("danbooru","gelbooru","pixiv"):
+                c.setdefault(name,{})["enabled"]=name==args.source
+            db.execute("UPDATE source_health SET retry_at=0 WHERE source=%s",(args.source,))
+            items=list(candidates(c,db))
+            health=db.execute("SELECT failures,error FROM source_health WHERE source=%s",(args.source,)).fetchone()
+            print("Source:",args.source,"Candidates:",len(items),"Health:",health)
+            if not health or health[0] or not items:
+                raise SystemExit(1)
+            for item in items[:5]:
+                try:
+                    data,im=download(item,c)
+                    print("Image OK:",im.size,len(data))
+                    return
+                except Exception as e:
+                    LOG.warning("Probe image failed: %s",type(e).__name__)
+            raise SystemExit(1)
         if args.command=="stats":
             print("Posts:",db.execute("SELECT status,count(*) FROM art GROUP BY status").fetchall())
             print("Seen:",db.execute("SELECT count(*) FROM seen").fetchone()[0])

@@ -2,20 +2,22 @@ from PIL import Image, ImageOps
 import math
 
 def dhash(im):
-    px=list(ImageOps.grayscale(im).resize((9,8),Image.Resampling.LANCZOS).getdata())
+    px=list(ImageOps.grayscale(im).resize((9,8),Image.Resampling.LANCZOS).tobytes())
     return format(sum((px[y*9+x]>px[y*9+x+1]) << (y*8+x) for y in range(8) for x in range(8)),"016x")
 
 def signatures(im):
     w,h=im.size
     result=[]
-    for fraction in (0,0.08,0.16):
-        x,y=int(w*fraction),int(h*fraction)
-        crop=im.crop((x,y,w-x,h-y))
+    for left,top,right,bottom in ((0,0,0,0),(.08,.08,.08,.08),(.16,.16,.16,.16),(.25,.25,.25,.25),(.25,0,0,0),(0,0,.25,0),(0,.25,0,0),(0,0,0,.25)):
+        crop=im.crop((int(w*left),int(h*top),max(1,int(w*(1-right))),max(1,int(h*(1-bottom))))
         result.extend((dhash(crop),dhash(ImageOps.mirror(crop))))
     return result
 
 def similar(a,b,threshold=3):
-    return sum(any((int(x,16)^int(y,16)).bit_count()<=threshold for y in b) for x in set(a))>=2
+    # Require two distinct matches in both directions; ignore flat hashes.
+    a={int(x,16) for x in a if 8<=int(x,16).bit_count()<=56}
+    b={int(x,16) for x in b if 8<=int(x,16).bit_count()<=56}
+    return min(sum(any((x^y).bit_count()<=threshold for y in b) for x in a),sum(any((x^y).bit_count()<=threshold for x in a) for y in b))>=2
 
 def rank(p,created,now,recent):
     try:
