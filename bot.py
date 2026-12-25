@@ -4,6 +4,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import psycopg
 from psycopg.types.json import Jsonb
 import warnings
@@ -28,6 +29,19 @@ def get(url, **kwargs):
     r.raise_for_status()
     return r
 
+def attribution(p):
+    artist=p.get("tag_string_artist") or "Unknown"
+    artist=artist.replace("_"," ")
+    source=str(p.get("source") or "")
+    u=urlparse(source)
+    if u.scheme=="https" and u.hostname and (u.hostname=="pximg.net" or u.hostname.endswith(".pximg.net")):
+        match=re.search(r"/(\d+)_p\d+(?:_[^/]*)?\.[a-zA-Z0-9]+$",u.path)
+        if match:
+            return artist,"pixiv","https://www.pixiv.net/artworks/"+match.group(1)
+    if u.scheme=="https" and u.hostname in ("www.pixiv.net","pixiv.net") and re.search(r"/artworks/\d+",u.path):
+        return artist,"pixiv",source
+    return artist,"danbooru",source if u.scheme=="https" and u.hostname else "https://danbooru.donmai.us/posts/"+str(p["id"])
+
 def candidates(c,db):
     for name in ("danbooru", "gelbooru", "pixiv"):
         s = c.get(name, {})
@@ -43,7 +57,8 @@ def candidates(c,db):
                 for p in rows:
                     if p.get("rating") != "g" or p.get("is_deleted") or p.get("is_banned") or not p.get("file_url"):
                         continue
-                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=p.get("source") if str(p.get("source","")).startswith("https://") else "https://danbooru.donmai.us/posts/"+str(p["id"]), artist=p.get("tag_string_artist") or "Unknown", source=name, date=p["created_at"], score=p.get("score",0))
+                    artist,credit,url=attribution(p)
+                    yield dict(key="danbooru:"+str(p["id"]), image=p["file_url"], url=url, artist=artist, source=name, credit_source=credit, date=p["created_at"], score=p.get("score",0))
             elif name == "gelbooru":
                 params = {"page":"dapi","s":"post","q":"index","json":1,"limit":100,"tags":s["tag"]+" rating:general"}
                 if not (os.getenv("GELBOORU_API_KEY") and os.getenv("GELBOORU_USER_ID")):
@@ -122,7 +137,7 @@ def publish(db,c,p,slot):
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
         metric(db,"duplicate")
         return False
-    caption=c["caption"].format(**p)
+    caption=c["caption"].format(**dict(p,source=p.get("credit_source",p["source"])))
     if len(caption.encode("utf-16-le"))//2>1024:
         raise ValueError("caption too long")
     im.thumbnail((2400,2400))
