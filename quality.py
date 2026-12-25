@@ -62,3 +62,14 @@ def custom_reason(p,rules):
         if rule and any(norm(rule) in norm(field) for field in fields):
             return "Custom rule: "+rule
     return None
+
+def pixiv_reason(p):
+    import unicodedata
+    if p.get("source")!="pixiv":
+        return None
+    if type(p.get("page_count")) is not int or p["page_count"]!=1:
+        return "Pixiv: multi-page or unverified page count"
+    tags={unicodedata.normalize("NFKC",str(t)).casefold().strip() for t in p.get("tags",[])}
+    if not tags & {"aemeath","エイメス","爱弥斯","愛彌斯"}:
+        return "Pixiv: missing exact Aemeath tag"
+    return None

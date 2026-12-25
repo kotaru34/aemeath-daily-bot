@@ -15,3 +15,13 @@ class ModerationTests(unittest.TestCase):
         from quality import custom_reason
         self.assertTrue(custom_reason({"title":"ＡＥＭＥＡＴＨ SALE"},["aemeath sale"]))
         self.assertIsNone(custom_reason({"title":"Fan art"},["sale"]))
+
+    def test_pixiv_page_policy(self):
+        from quality import pixiv_reason
+        base={"source":"pixiv","tags":["エイメス"],"page_count":1}
+        self.assertIsNone(pixiv_reason(base))
+        for count in (None,0,2,10,"1",True):
+            self.assertTrue(pixiv_reason(dict(base,page_count=count)))
+        self.assertTrue(pixiv_reason({"source":"pixiv","tags":["Aemeath"]}))
+        self.assertTrue(pixiv_reason(dict(base,tags=["not Aemeath"])))
+        self.assertIsNone(pixiv_reason({"source":"danbooru"}))

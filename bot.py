@@ -9,7 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import warnings
 from db import initialize, effective_config
-from quality import signatures, similar, rank, dhash, commercial_reason, work_key, custom_reason
+from quality import signatures, similar, rank, dhash, commercial_reason, work_key, custom_reason, pixiv_reason
 import time
 import tomllib
 from pathlib import Path
@@ -88,7 +88,7 @@ def candidates(c,db):
                     for i,page in enumerate(pages):
                         u=page["image_urls"].get("original") or page["image_urls"].get("original_image_url")
                         if u:
-                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,title=p.get("title",""),description=p.get("caption",""),tags=tags,date=p.create_date,score=p.get("total_bookmarks",0))
+                            yield dict(key=f"pixiv:{p.id}:{i}",image=u,url=f"https://www.pixiv.net/artworks/{p.id}",artist=p.user.name,source=name,page_count=p.get("page_count"),title=p.get("title",""),description=p.get("caption",""),tags=tags,date=p.create_date,score=p.get("total_bookmarks",0))
             db.execute("INSERT INTO source_health(source,last_ok) VALUES (%s,%s) ON CONFLICT(source) DO UPDATE SET failures=0,last_ok=EXCLUDED.last_ok,retry_at=0,error=NULL",(name,time.time()))
         except Exception as e:
             failures=(health[0] if health else 0)+1
@@ -132,6 +132,10 @@ def metric(db,name):
 
 def eligible(db,p):
     key=work_key(p)
+    reason=pixiv_reason(p)
+    if reason:
+        db.execute("INSERT INTO moderation_event(key,reason) VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET reason=EXCLUDED.reason",(key,reason))
+        return False
     if db.execute("SELECT 1 FROM blocked_work WHERE key=%s",(key,)).fetchone():
         return False
     if db.execute("SELECT 1 FROM moderation_override WHERE key=%s",(key,)).fetchone():
@@ -140,6 +144,7 @@ def eligible(db,p):
     reason=commercial_reason(p.get("title"),p.get("description"),p.get("tags",[])) or custom_reason(p,rules)
     if reason:
         db.execute("INSERT INTO blocked_work VALUES (%s,%s) ON CONFLICT DO NOTHING",(key,reason))
+        db.execute("INSERT INTO moderation_event(key,reason) VALUES (%s,%s) ON CONFLICT DO NOTHING",(key,reason))
         return False
     return "tags" in p
 
