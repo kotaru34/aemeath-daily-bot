@@ -25,7 +25,7 @@ def api(method, **payload):
     return data["result"]
 
 def connect():
-    return psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,connect_timeout=10)
+    return psycopg.connect(os.environ["DATABASE_URL"],autocommit=True,connect_timeout=10,client_encoding="UTF8")
 
 def save(db,key,value):
     db.execute("INSERT INTO settings VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(key,Jsonb(value)))
