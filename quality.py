@@ -51,3 +51,14 @@ def work_key(p):
     if not match:
         match=re.search(r"^https://(?:www\.)?pixiv\.net/(?:en/)?artworks/(\d+)(?:[/?#]|$)",p.get("url",""))
     return "pixiv:"+match.group(1) if match else p["key"]
+
+def custom_reason(p,rules):
+    import unicodedata
+    from html import unescape
+    def norm(s):
+        return unicodedata.normalize("NFKC",unescape(str(s or ""))).casefold()
+    fields=[p.get("title"),p.get("description"),*p.get("tags",[])]
+    for rule in rules:
+        if rule and any(norm(rule) in norm(field) for field in fields):
+            return "Custom rule: "+rule
+    return None

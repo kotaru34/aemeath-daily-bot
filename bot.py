@@ -9,7 +9,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import warnings
 from db import initialize, effective_config
-from quality import signatures, similar, rank, dhash, commercial_reason, work_key
+from quality import signatures, similar, rank, dhash, commercial_reason, work_key, custom_reason
 import time
 import tomllib
 from pathlib import Path
@@ -84,10 +84,6 @@ def candidates(c,db):
                     if p.get("x_restrict") != 0 or p.get("sanity_level",99)>4 or p.get("type")!="illust":
                         continue
                     tags=[v for tag in p.get("tags",[]) for v in (tag.get("name"),tag.get("translated_name")) if v]
-                    reason=commercial_reason(p.get("title"),p.get("caption"),tags)
-                    if reason:
-                        db.execute("INSERT INTO blocked_work VALUES (%s,%s) ON CONFLICT DO NOTHING",("pixiv:"+str(p["id"]),reason))
-                        continue
                     pages = p.get("meta_pages") or [{"image_urls":p.get("meta_single_page",{})}]
                     for i,page in enumerate(pages):
                         u=page["image_urls"].get("original") or page["image_urls"].get("original_image_url")
@@ -138,7 +134,10 @@ def eligible(db,p):
     key=work_key(p)
     if db.execute("SELECT 1 FROM blocked_work WHERE key=%s",(key,)).fetchone():
         return False
-    reason=commercial_reason(p.get("title"),p.get("description"),p.get("tags",[]))
+    if db.execute("SELECT 1 FROM moderation_override WHERE key=%s",(key,)).fetchone():
+        return "tags" in p
+    rules=[v.decode("utf-8") if isinstance(v,bytes) else v for v, in db.execute("SELECT term FROM moderation_rule ORDER BY term")]
+    reason=commercial_reason(p.get("title"),p.get("description"),p.get("tags",[])) or custom_reason(p,rules)
     if reason:
         db.execute("INSERT INTO blocked_work VALUES (%s,%s) ON CONFLICT DO NOTHING",(key,reason))
         return False
@@ -172,6 +171,7 @@ def publish(db,c,p,slot):
         db.execute("INSERT INTO art VALUES (%s,%s,%s,%s,%s,%s,%s)",(sha,dh,p["key"],slot,"pending",time.time(),None))
         db.execute("INSERT INTO seen VALUES (%s) ON CONFLICT DO NOTHING",(p["key"],))
         db.execute("INSERT INTO fingerprints VALUES (%s,%s)",(sha,hashes))
+        db.execute("INSERT INTO publication_chat VALUES (%s,%s)",(sha,str(c["chat_id"])))
         db.execute("INSERT INTO publication_payload VALUES (%s,%s)",(sha,Jsonb(p)))
         db.execute("INSERT INTO art_metadata VALUES (%s,%s)",(sha,p.get("artist","Unknown")))
     try:
@@ -283,7 +283,7 @@ def main():
             for name in ("danbooru","gelbooru","pixiv"):
                 c.setdefault(name,{})["enabled"]=name==args.source
             db.execute("UPDATE source_health SET retry_at=0 WHERE source=%s",(args.source,))
-            items=list(candidates(c,db))
+            items=[p for p in candidates(c,db) if eligible(db,p)]
             health=db.execute("SELECT failures,error FROM source_health WHERE source=%s",(args.source,)).fetchone()
             print("Source:",args.source,"Candidates:",len(items),"Health:",health)
             if not health or health[0] or not items:

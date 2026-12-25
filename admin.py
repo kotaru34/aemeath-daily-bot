@@ -12,10 +12,14 @@ import psycopg
 from psycopg.types.json import Jsonb
 from db import initialize, effective_config
 from bot import run
+from quality import work_key
+from pathlib import Path
+from PIL import Image
+import io
 
 LOG=logging.getLogger("aemeath.admin")
 SOURCES=("danbooru","gelbooru","pixiv")
-MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"},{"text":"Health","callback_data":"health"}]]}
+MENU={"inline_keyboard":[[{"text":"Statistics","callback_data":"stats"},{"text":"Queue","callback_data":"queue"}],[{"text":"Settings","callback_data":"settings"},{"text":"Edit caption","callback_data":"caption"}],[{"text":"Pause / resume","callback_data":"pause"}],[{"text":"Publish now","callback_data":"confirm"},{"text":"Health","callback_data":"health"}],[{"text":"Moderation","callback_data":"moderation"}]]}
 
 def api(method, **payload):
     r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,json=payload,timeout=(10,45))
@@ -48,6 +52,86 @@ def caption_valid(value):
 def as_text(value):
     return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
 
+
+MOD={"inline_keyboard":[[{"text":"Recent posts","callback_data":"recent"},{"text":"Blacklist","callback_data":"blacklist"}],[{"text":"Filter log","callback_data":"filterlog"},{"text":"Filter rules","callback_data":"rules"}],[{"text":"Back","callback_data":"menu"}]]}
+
+def moderation(db,cmd,arg,c,chat,cb):
+    if cmd=="moderation":
+        return "Moderation",MOD
+    if cmd=="recent":
+        rows=db.execute("SELECT message_id,key FROM art WHERE status='sent' ORDER BY created DESC LIMIT 10").fetchall()
+        return "Select a publication",{"inline_keyboard":[[{"text":as_text(k),"callback_data":"post "+str(mid)}] for mid,k in rows if mid is not None]+MOD["inline_keyboard"]}
+    if cmd in ("post","reject","rejectdelete"):
+        if not arg.isdecimal() or len(arg)>18:
+            return "Invalid publication ID",MOD
+        rows=db.execute("SELECT a.sha,a.key,m.artist,p.payload,r.deleted,pc.chat_id FROM art a LEFT JOIN art_metadata m USING(sha) LEFT JOIN publication_payload p USING(sha) LEFT JOIN rejected_post r USING(sha) LEFT JOIN publication_chat pc USING(sha) WHERE a.message_id=%s AND a.status='sent'",(int(arg),)).fetchall()
+        if len(rows)!=1:
+            return "Publication missing or ambiguous",MOD
+        sha,key,artist,payload,deleted,target=rows[0]
+        sha,key=as_text(sha),as_text(key)
+        payload=payload or {}
+        wk=work_key(dict(payload,key=key))
+        if cmd=="post":
+            msg=key+"\n"+as_text(artist)+"\n"+str(payload.get("url",""))+"\n"+str(payload.get("title",""))+"\n"+str(payload.get("description",""))[:500]
+            keyboard={"inline_keyboard":[[{"text":"Block work","callback_data":"reject "+arg},{"text":"Block & delete","callback_data":"rejectdelete "+arg}]]+MOD["inline_keyboard"]}
+            path=Path(c["archive"])/(sha+".img")
+            if path.is_file():
+                try:
+                    with Image.open(path) as im:
+                        im.thumbnail((640,640))
+                        buf=io.BytesIO()
+                        im.convert("RGB").save(buf,format="JPEG",quality=80)
+                    response=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendPhoto",data={"chat_id":chat},files={"photo":("preview.jpg",buf.getvalue(),"image/jpeg")},timeout=(10,30))
+                    response.raise_for_status()
+                except Exception:
+                    LOG.warning("Moderation preview unavailable")
+            return msg,keyboard
+        if not cb:
+            return "Select a post using Recent posts first.",MOD
+        if not db.execute("SELECT pg_try_advisory_lock(184722,1)").fetchone()[0]:
+            return "Publisher busy. Try again.",MOD
+        try:
+            with db.transaction():
+                db.execute("DELETE FROM moderation_override WHERE key=%s",(wk,))
+                db.execute("INSERT INTO blocked_work VALUES (%s,'Admin rejected') ON CONFLICT(key) DO UPDATE SET reason=EXCLUDED.reason",(wk,))
+                db.execute("INSERT INTO rejected_post(sha) VALUES (%s) ON CONFLICT DO NOTHING",(sha,))
+            if cmd=="rejectdelete" and not deleted:
+                if target is None:
+                    return "Blocked. Legacy post has no recorded channel ID; delete manually.",MOD
+                try:
+                    api("deleteMessage",chat_id=as_text(target),message_id=int(arg))
+                    db.execute("UPDATE rejected_post SET deleted=true WHERE sha=%s",(sha,))
+                except Exception:
+                    return "Blocked. Telegram deletion failed or message already removed.",MOD
+            return "Work blocked. "+("Telegram deletion confirmed." if cmd=="rejectdelete" else "Telegram post unchanged."),MOD
+        finally:
+            db.execute("SELECT pg_advisory_unlock(184722,1)")
+    if cmd in ("blacklist","filterlog"):
+        table="blocked_work" if cmd=="blacklist" else "moderation_event"
+        rows=db.execute("SELECT key,reason FROM "+table+" ORDER BY "+("key" if cmd=="blacklist" else "created DESC")+" LIMIT 25").fetchall()
+        return ("Blacklist" if cmd=="blacklist" else "Filter log")+"\n\n"+"\n".join(as_text(k)+": "+as_text(v) for k,v in rows)+("\n\n/unblock pixiv:123" if cmd=="blacklist" else ""),MOD
+    if cmd=="unblock":
+        if not arg or len(arg)>100:
+            return "Usage: /unblock pixiv:123",MOD
+        with db.transaction():
+            row=db.execute("DELETE FROM blocked_work WHERE key=%s RETURNING key",(arg,)).fetchone()
+            if row:
+                db.execute("INSERT INTO moderation_override VALUES (%s) ON CONFLICT DO NOTHING",(arg,))
+        return ("Unblocked; existing image fingerprints retained." if row else "Not found"),MOD
+    if cmd=="rules":
+        rows=db.execute("SELECT term FROM moderation_rule ORDER BY term LIMIT 50").fetchall()
+        return "Custom rules (case-insensitive substring)\n"+"\n".join(as_text(v) for v, in rows)+"\n\n/ruleadd phrase\n/ruledel phrase",MOD
+    if cmd in ("ruleadd","ruledel"):
+        term=arg.strip()
+        if not 2<=len(term)<=100:
+            return "Rule must contain 2–100 characters.",MOD
+        if cmd=="ruleadd":
+            db.execute("INSERT INTO moderation_rule VALUES (%s) ON CONFLICT DO NOTHING",(term,))
+        else:
+            db.execute("DELETE FROM moderation_rule WHERE term=%s",(term,))
+        return "Rule updated. Existing blacklist entries are retained.",MOD
+    return "Moderation",MOD
+
 def handle(db,update,base):
     cb=update.get("callback_query")
     m=cb["message"] if cb else update["message"]
@@ -65,7 +149,9 @@ def handle(db,update,base):
     c=effective_config(db,base)
     keyboard=MENU
     formatted=False
-    if cmd=="stats":
+    if cmd in ("moderation","recent","post","reject","rejectdelete","blacklist","filterlog","unblock","rules","ruleadd","ruledel"):
+        msg,keyboard=moderation(db,cmd,arg,c,chat,cb)
+    elif cmd=="stats":
         rows=db.execute("SELECT status,count(*) FROM art GROUP BY status ORDER BY status").fetchall()
         sources=db.execute("SELECT split_part(key,':',1),count(*) FROM art WHERE status='sent' GROUP BY 1").fetchall()
         last=db.execute("SELECT to_timestamp(max(created)) FROM art WHERE status='sent'").fetchone()[0]
@@ -143,7 +229,7 @@ def handle(db,update,base):
                 slot="manual-"+str(cb["id"])
                 run(c,db,force_slot=slot)
                 row=db.execute("SELECT status FROM art WHERE slot=%s",(slot,)).fetchone()
-                msg="Publication: "+(row[0] if row else "no eligible image or rejected")
+                msg="Publication: "+(as_text(row[0]) if row else "no eligible image or rejected")
             finally:
                 db.execute("SELECT pg_advisory_unlock(184722,1)")
     else:

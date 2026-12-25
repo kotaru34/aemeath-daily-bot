@@ -10,3 +10,8 @@ class ModerationTests(unittest.TestCase):
     def test_album(self):
         self.assertEqual(work_key({"key":"pixiv:153695301:1"}),"pixiv:153695301")
         self.assertEqual(work_key({"key":"danbooru:1","url":"https://www.pixiv.net/artworks/153695301"}),"pixiv:153695301")
+
+    def test_custom_rule(self):
+        from quality import custom_reason
+        self.assertTrue(custom_reason({"title":"ＡＥＭＥＡＴＨ SALE"},["aemeath sale"]))
+        self.assertIsNone(custom_reason({"title":"Fan art"},["sale"]))

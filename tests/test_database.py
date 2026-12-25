@@ -20,7 +20,7 @@ class DatabaseTests(unittest.TestCase):
         self.db.execute("INSERT INTO schema_version VALUES (1)")
         initialize(self.db)
         initialize(self.db)
-        self.assertEqual(self.db.execute("SELECT version FROM schema_version").fetchall(),[(4,)])
+        self.assertEqual(self.db.execute("SELECT version FROM schema_version").fetchall(),[(5,)])
         self.db.execute("INSERT INTO settings VALUES (%s,%s)",("caption",Jsonb("日本語\n{artist}")))
         self.assertEqual(effective_config(self.db,{"caption":"old"})["caption"],"日本語\n{artist}")
         self.db.execute("INSERT INTO art VALUES ('a','0','key','slot','pending',0,NULL)")
