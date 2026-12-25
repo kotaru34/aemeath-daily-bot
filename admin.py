@@ -4,6 +4,7 @@ import os
 import time
 import tomllib
 import string
+import traceback
 from html import escape
 from zoneinfo import ZoneInfo
 import requests
@@ -44,6 +45,9 @@ def caption_valid(value):
     except ValueError:
         return False
 
+def as_text(value):
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+
 def handle(db,update,base):
     cb=update.get("callback_query")
     m=cb["message"] if cb else update["message"]
@@ -65,13 +69,13 @@ def handle(db,update,base):
         rows=db.execute("SELECT status,count(*) FROM art GROUP BY status ORDER BY status").fetchall()
         sources=db.execute("SELECT split_part(key,':',1),count(*) FROM art WHERE status='sent' GROUP BY 1").fetchall()
         last=db.execute("SELECT to_timestamp(max(created)) FROM art WHERE status='sent'").fetchone()[0]
-        counts=dict(rows)
+        counts={as_text(s):n for s,n in rows}
         last_text=last.astimezone(ZoneInfo(c["timezone"])).strftime("%d.%m.%Y %H:%M") if last else "Never"
-        msg="<b>📊 Statistics</b>\n\nPublished: <b>"+str(counts.get("sent",0))+"</b>\nUnconfirmed: "+str(counts.get("pending",0))+"\nLast publication: "+escape(last_text)+"\n\n<b>By source</b>\n"+"\n".join(escape(s.title())+": "+str(n) for s,n in sources)
+        msg="<b>📊 Statistics</b>\n\nPublished: <b>"+str(counts.get("sent",0))+"</b>\nUnconfirmed: "+str(counts.get("pending",0))+"\nLast publication: "+escape(last_text)+"\n\n<b>By source</b>\n"+"\n".join(escape(as_text(s).title())+": "+str(n) for s,n in sources)
         formatted=True
     elif cmd=="queue":
         rows=db.execute("SELECT split_part(key,':',1),count(*) FROM queue WHERE key NOT IN (SELECT key FROM seen) AND created >= %s GROUP BY 1",(time.time()-c["max_age_days"]*86400,)).fetchall()
-        msg="<b>🖼 Queue</b>\n\nTotal: <b>"+str(sum(n for _,n in rows))+"</b>\n"+"\n".join(escape(s.title())+": "+str(n)+(" (disabled)" if not c.get(s,{}).get("enabled") else "") for s,n in rows)
+        msg="<b>🖼 Queue</b>\n\nTotal: <b>"+str(sum(n for _,n in rows))+"</b>\n"+"\n".join(escape(as_text(s).title())+": "+str(n)+(" (disabled)" if not c.get(as_text(s),{}).get("enabled") else "") for s,n in rows)
         formatted=True
     elif cmd=="settings":
         hours=", ".join(f"{h:02d}:00" for h in c["hours"])
@@ -167,7 +171,12 @@ def main():
                                 base=tomllib.load(f)
                             handle(db,update,base)
                         except Exception as e:
-                            LOG.warning("Admin action failed: %s",type(e).__name__)
+                            LOG.warning("Admin action failed: %s at %s",type(e).__name__, " > ".join(f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}" for frame in traceback.extract_tb(e.__traceback__)))
+                            try:
+                                message=update.get("message") or update.get("callback_query",{}).get("message")
+                                api("sendMessage",chat_id=message["chat"]["id"],text="Action failed ("+type(e).__name__+"). Check the service journal.",reply_markup=MENU)
+                            except Exception:
+                                pass
         except Exception as e:
             LOG.warning("Admin connection failed: %s",type(e).__name__)
             time.sleep(10)
