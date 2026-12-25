@@ -175,7 +175,7 @@ def main():
     with open(args.config,"rb") as f:
         c=tomllib.load(f)
     Path(c["archive"]).mkdir(parents=True,exist_ok=True)
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, connect_timeout=10) as db:
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True, connect_timeout=10, client_encoding="UTF8") as db:
         if not db.execute("SELECT pg_try_advisory_lock(184722, 1)").fetchone()[0]:
             LOG.info("Another worker is active")
             return
